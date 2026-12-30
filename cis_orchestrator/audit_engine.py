@@ -86,6 +86,17 @@ def true(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.lower() == "true")
 
 
+def is_admin_role(role: str) -> bool:
+    """Recognize risky predefined roles without guessing custom-role permissions.
+
+    This deliberately covers Owner/Editor and administrative predefined role
+    names. Custom-role permissions and inherited grants need separate review.
+    """
+    return role in ("roles/owner", "roles/editor") or (
+        role.startswith("roles/") and "admin" in role.rsplit("/", 1)[-1].lower()
+    )
+
+
 def short_name(path: str) -> str:
     return str(path or "").rstrip("/").split("/")[-1]
 
@@ -128,6 +139,45 @@ def public_bindings(policy: dict) -> list[str]:
             if m in ("allUsers", "allAuthenticatedUsers")]
 
 
+def managed_alert_threshold_matches(threshold: dict, marker: str, resource_types=None) -> bool:
+    """Check the reviewed counter-alert template, not end-to-end delivery.
+
+    Missing fields do not inherit optimistic defaults. Explicitly configured
+    resource types use the same canonical selector as the remediation planner.
+    """
+    if not isinstance(threshold, dict):
+        return False
+    flt = threshold.get("filter", "")
+    if not isinstance(flt, str) or not re.search(
+            r'metric\.type\s*=\s*"' + re.escape(marker) + r'"', flt):
+        return False
+    if resource_types:
+        values = [resource_types] if isinstance(resource_types, str) else resource_types
+        if (not isinstance(values, list) or not values
+                or any(not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", value)
+                       for value in values)):
+            return False
+        resource_filter = " OR ".join('resource.type="' + value + '"' for value in sorted(set(values)))
+        expected_filter = 'metric.type="' + marker + '" AND (' + resource_filter + ')'
+        if flt.strip() != expected_filter:
+            return False
+    value = threshold.get("thresholdValue")
+    if type(value) not in (int, float) or value != 0:
+        return False
+    if threshold.get("comparison") != "COMPARISON_GT" or threshold.get("duration") != "0s":
+        return False
+    aggregations = threshold.get("aggregations")
+    if not isinstance(aggregations, list) or len(aggregations) != 1:
+        return False
+    aggregation = aggregations[0]
+    if (not isinstance(aggregation, dict) or aggregation.get("alignmentPeriod") != "60s"
+            or aggregation.get("perSeriesAligner") != "ALIGN_SUM"):
+        return False
+    trigger = threshold.get("trigger")
+    return (isinstance(trigger, dict) and type(trigger.get("count")) is int
+            and trigger["count"] == 1 and "percent" not in trigger)
+
+
 class AuditEngine:
     def __init__(self, config: dict, output: Path):
         self.config = config
@@ -150,36 +200,56 @@ class AuditEngine:
 
     def iam(self):
         accounts = self.g.json("iam", "service-accounts", "list")
-        user_keys = []
+        user_keys, disabled_keys = [], []
         for sa in accounts:
             email = sa.get("email")
             if not email:
                 continue
             keys = self.g.json("iam", "service-accounts", "keys", "list", f"--iam-account={email}", "--managed-by=user")
-            user_keys.extend((email, key.get("name", "")) for key in keys)
-        self.set("1.5", "FAIL" if user_keys else "PASS", f"User-managed key count: {len(user_keys)}; service accounts checked: {len(accounts)}", "project service accounts")
+            for key in keys:
+                target = disabled_keys if true(key.get("disabled")) else user_keys
+                target.append((email, key.get("name", "")))
+        self.set("1.5", "FAIL" if user_keys or disabled_keys else "PASS",
+                 f"User-managed keys: {len(user_keys) + len(disabled_keys)}; active: {len(user_keys)}; disabled: {len(disabled_keys)}; service accounts checked: {len(accounts)}",
+                 "project service accounts; disabled user-managed keys still count")
         policy = self.g.json("projects", "get-iam-policy", self.project)
         bindings = policy.get("bindings", [])
         sa_admin = [(b.get("role"), m) for b in bindings
-                    if b.get("role") in ("roles/iam.serviceAccountAdmin", "roles/iam.serviceAccountKeyAdmin")
+                    if is_admin_role(b.get("role", ""))
                     for m in b.get("members", []) if m.startswith("serviceAccount:")]
-        self.set("1.6", "FAIL" if sa_admin else "PASS", f"Direct project-level SA admin/key-admin grants to SA: {len(sa_admin)}", "direct project IAM only")
+        unknown_sa_roles = [(b.get("role"), m) for b in bindings
+                            if b.get("role", "").startswith(("projects/", "organizations/"))
+                            for m in b.get("members", []) if m.startswith("serviceAccount:")]
+        status16 = "FAIL" if sa_admin else ("REVIEW" if unknown_sa_roles else "PASS")
+        self.set("1.6", status16,
+                 f"Direct project-level Owner/Editor/admin grants to SA: {len(sa_admin)}; custom-role grants needing review: {len(unknown_sa_roles)}",
+                 "direct project IAM only; inherited grants and custom-role permissions not evaluated")
         sa_users = [b.get("role") for b in bindings if b.get("role") in
                     ("roles/iam.serviceAccountUser", "roles/iam.serviceAccountTokenCreator")
                     and b.get("members")]
         self.set("1.7", "FAIL" if sa_users else "PASS", f"Direct project-level Service Account User/Token Creator bindings: {len(sa_users)}", "direct project IAM only")
 
     def monitoring(self):
+        logging_settings = self.config.get("remediation", {}).get("logging", {})
+        strict_templates = logging_settings.get("enforce_managed_filters") is True
+        selected_channel = logging_settings.get("notification_channel")
         metrics = self.g.json("logging", "metrics", "list")
         policies = self.g.json("monitoring", "policies", "list")
         try:
             channels = self.g.json("beta", "monitoring", "channels", "list")
-            channel_names = {ch.get("name") for ch in channels if ch.get("enabled", True)}
+            if strict_templates:
+                channel_names = {ch.get("name") for ch in channels
+                                 if true(ch.get("enabled")) and ch.get("verificationStatus", "VERIFICATION_STATUS_UNSPECIFIED")
+                                 in {"VERIFIED", "VERIFICATION_STATUS_UNSPECIFIED"}}
+            else:
+                channel_names = {ch.get("name") for ch in channels if ch.get("enabled", True)}
             channel_err = None
         except Exception as e:
             channel_names = set()
             channel_err = str(e)
         by_name = {short_name(m.get("name", "")): m for m in metrics}
+        if strict_templates:
+            from remediation_logging import LOGGING_RULES
         for cid, metric_name in self.config["logging_metrics"].items():
             metric = by_name.get(metric_name)
             if not metric:
@@ -188,28 +258,45 @@ class AuditEngine:
             if not metric.get("filter", "").strip():
                 self.set(cid, "FAIL", f"Log-based metric {metric_name} has an empty filter")
                 continue
+            if strict_templates and true(metric.get("disabled")):
+                self.set(cid, "FAIL", f"Log-based metric {metric_name} is disabled")
+                continue
+            if strict_templates and metric.get("filter", "").strip() != LOGGING_RULES[cid]["filter"]:
+                self.set(cid, "FAIL", f"Log-based metric {metric_name} does not match the reviewed managed filter template")
+                continue
             marker = "logging.googleapis.com/user/" + metric_name
             linked = []
             for pol in policies:
-                if pol.get("enabled", True) is False:
+                if not true(pol.get("enabled", True)):
                     continue
                 for cond in pol.get("conditions", []):
                     threshold = cond.get("conditionThreshold", {})
                     flt = threshold.get("filter", "")
-                    if marker in flt and pol.get("notificationChannels"):
+                    matches = (managed_alert_threshold_matches(
+                        threshold, marker, logging_settings.get("resource_types", {}).get(cid)
+                    ) if strict_templates else marker in flt)
+                    if matches and pol.get("notificationChannels"):
                         linked.append(pol)
                         break
             if not linked:
-                self.set(cid, "FAIL", f"Metric {metric_name} exists; no enabled threshold alert with notification channel")
+                detail = ("no enabled alert matching the reviewed threshold template with notification channel"
+                          if strict_templates else "no enabled threshold alert with notification channel")
+                self.set(cid, "FAIL", f"Metric {metric_name} exists; {detail}")
                 continue
             if channel_err:
                 self.set(cid, "REVIEW", f"Linked alert found but notification channels could not be read: {channel_err[:150]}")
                 continue
-            valid = [p for p in linked if any(ch in channel_names for ch in p.get("notificationChannels", []))]
+            valid = [p for p in linked if any(
+                ch in channel_names and (not strict_templates or not selected_channel or ch == selected_channel)
+                for ch in p.get("notificationChannels", []))]
             if not valid:
-                self.set(cid, "REVIEW", f"Linked alert for {metric_name} has no verified enabled channel")
+                detail = ("no enabled, verification-eligible configured notification channel"
+                          if strict_templates and selected_channel else "no verified enabled channel")
+                self.set(cid, "FAIL" if strict_templates else "REVIEW", f"Linked alert for {metric_name} has {detail}")
             else:
-                self.set(cid, "PASS", f"Metric + enabled alert + enabled notification channel ({metric_name}); configuration only", "project configuration; delivery not tested")
+                detail = ("Managed filter + threshold template + enabled notification channel"
+                          if strict_templates else "Metric + enabled alert + enabled notification channel")
+                self.set(cid, "PASS", f"{detail} ({metric_name}); configuration only", "project configuration; delivery not tested")
 
     def dns(self):
         nets = self.g.json("compute", "networks", "list")
@@ -267,7 +354,8 @@ class AuditEngine:
             if not true(shield.get("enableVtpm")) or not true(shield.get("enableIntegrityMonitoring")):
                 weak48.append(name)
             for nic in info.get("networkInterfaces", []):
-                if nic.get("accessConfigs") or nic.get("ipv6AccessConfigs"):
+                if (nic.get("accessConfigs") or nic.get("ipv6AccessConfigs")
+                        or nic.get("externalIpv6") or nic.get("externalIPv6")):
                     weak49.append(name)
                     break
         self.set("4.3", "FAIL" if weak43 else "PASS", f"VMs without block-project-ssh-keys or effective OS Login: {', '.join(weak43) if weak43 else 'none'}")

@@ -1,0 +1,10 @@
+---
+- name: Apply one reviewed Cloud Storage remediation plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_controls: ['5.1', '5.2']
+  tasks:
+    - name: Run the shared guarded executor
+      ansible.builtin.include_tasks: tasks/apply_plan.yml

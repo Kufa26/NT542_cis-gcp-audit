@@ -1,0 +1,10 @@
+---
+- name: Apply one reviewed metric and alert remediation plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_controls: ['2.5', '2.6', '2.7', '2.8', '2.9', '2.10']
+  tasks:
+    - name: Run the shared guarded executor
+      ansible.builtin.include_tasks: tasks/apply_plan.yml

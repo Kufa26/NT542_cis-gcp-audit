@@ -1,0 +1,64 @@
+---
+- name: Validate the selected plan and control
+  ansible.builtin.assert:
+    that:
+      - remediation_control | default('') in allowed_controls
+      - target_project | default('') | length > 0
+      - remediation_plan | default('') | length > 0
+      - remediation_config | default('') | length > 0
+    fail_msg: Run this playbook through cis_orchestrator/main.py with a reviewed plan.
+
+- name: Verify the active GCP Project
+  ansible.builtin.command:
+    argv: [gcloud, config, get-value, project]
+  register: active_project
+  changed_when: false
+  check_mode: false
+
+- name: Refuse a different active Project
+  ansible.builtin.assert:
+    that:
+      - active_project.stdout | trim == target_project
+
+- name: Show the complete plan without applying
+  ansible.builtin.command:
+    argv:
+      - '{{ remediation_python | default("python3") }}'
+      - '{{ playbook_dir }}/../remediation.py'
+      - --config
+      - '{{ remediation_config }}'
+      - --plan
+      - '{{ remediation_plan }}'
+      - --control
+      - '{{ remediation_control }}'
+      - --project
+      - '{{ target_project }}'
+  changed_when: false
+  check_mode: false
+  when: not (approve_change | default(false) | bool) or ansible_check_mode
+
+- name: Require the approved plan digest
+  ansible.builtin.assert:
+    that:
+      - remediation_expected_plan | default('') | length == 64
+  when: (approve_change | default(false) | bool) and not ansible_check_mode
+
+- name: Revalidate live state and apply only the approved plan
+  ansible.builtin.command:
+    argv:
+      - '{{ remediation_python | default("python3") }}'
+      - '{{ playbook_dir }}/../remediation.py'
+      - --config
+      - '{{ remediation_config }}'
+      - --plan
+      - '{{ remediation_plan }}'
+      - --control
+      - '{{ remediation_control }}'
+      - --project
+      - '{{ target_project }}'
+      - --expected-plan
+      - '{{ remediation_expected_plan }}'
+      - --apply
+  register: remediation_execution
+  changed_when: "'APPLIED_ACTIONS=0' not in remediation_execution.stdout"
+  when: (approve_change | default(false) | bool) and not ansible_check_mode

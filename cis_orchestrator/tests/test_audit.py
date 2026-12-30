@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from audit_engine import AuditEngine, network_ref, permitted_port, is_public
+from remediation_logging import LOGGING_RULES
 
 
 class FakeGCloud:
@@ -22,12 +23,20 @@ class FakeGCloud:
         if k == "projects get-iam-policy demo-project":
             return {"bindings": []}
         if k == "logging metrics list":
-            return [{"name": f"projects/demo-project/metrics/{n}", "filter": "protoPayload.methodName=\"method\""}
-                    for n in ["cis_25_owner_change_count", "cis_26_audit_config_change_count", "cis_27_custom_role_change_count", "cis_28_firewall_change_count", "cis_29_route_change_count", "cis_210_network_change_count"]]
+            names = {"2.5": "cis_25_owner_change_count", "2.6": "cis_26_audit_config_change_count",
+                     "2.7": "cis_27_custom_role_change_count", "2.8": "cis_28_firewall_change_count",
+                     "2.9": "cis_29_route_change_count", "2.10": "cis_210_network_change_count"}
+            return [{"name": f"projects/demo-project/metrics/{name}", "filter": LOGGING_RULES[cid]["filter"]}
+                    for cid, name in names.items()]
         if k == "monitoring policies list":
             names = ["cis_25_owner_change_count", "cis_26_audit_config_change_count", "cis_27_custom_role_change_count", "cis_28_firewall_change_count", "cis_29_route_change_count", "cis_210_network_change_count"]
             return [{"enabled": True, "notificationChannels": ["projects/demo-project/notificationChannels/123"],
-                     "conditions": [{"conditionThreshold": {"filter": 'metric.type="logging.googleapis.com/user/'+name+'"'}}]}
+                     "conditions": [{"conditionThreshold": {
+                         "filter": 'metric.type="logging.googleapis.com/user/'+name+'"',
+                         "comparison": "COMPARISON_GT", "thresholdValue": 0, "duration": "0s",
+                         "aggregations": [{"alignmentPeriod": "60s", "perSeriesAligner": "ALIGN_SUM"}],
+                         "trigger": {"count": 1},
+                     }}]}
                     for name in names]
         if k == "beta monitoring channels list":
             return [{"name": "projects/demo-project/notificationChannels/123", "enabled": True}]

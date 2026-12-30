@@ -1,0 +1,10 @@
+---
+- name: Apply one reviewed Compute Engine remediation plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    allowed_controls: ['4.3', '4.8', '4.9']
+  tasks:
+    - name: Run the shared guarded executor
+      ansible.builtin.include_tasks: tasks/apply_plan.yml

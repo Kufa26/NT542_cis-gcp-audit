@@ -10,9 +10,50 @@
     "2.10": "cis_210_network_change_count"
   },
   "playbooks": {
+    "1.5": "playbooks/remediate_iam.yml",
+    "1.6": "playbooks/remediate_iam.yml",
+    "1.7": "playbooks/remediate_iam.yml",
+    "2.5": "playbooks/remediate_logging.yml",
+    "2.6": "playbooks/remediate_logging.yml",
+    "2.7": "playbooks/remediate_logging.yml",
+    "2.8": "playbooks/remediate_logging.yml",
+    "2.9": "playbooks/remediate_logging.yml",
+    "2.10": "playbooks/remediate_logging.yml",
     "2.13": "../remediate_dns_213.yml",
     "2.14": "../remediate_214.yml",
     "3.6": "../remediate_firewall_36_37.yml",
-    "3.7": "../remediate_firewall_36_37.yml"
+    "3.7": "../remediate_firewall_36_37.yml",
+    "4.3": "playbooks/remediate_compute.yml",
+    "4.8": "playbooks/remediate_compute.yml",
+    "4.9": "playbooks/remediate_compute.yml",
+    "5.1": "playbooks/remediate_storage.yml",
+    "5.2": "playbooks/remediate_storage.yml"
+  },
+  "remediation": {
+    "iam": {
+      "key_names": [],
+      "key_action": "delete",
+      "acknowledge_key_delete": false,
+      "acknowledge_key_disable": false,
+      "remove_bindings": []
+    },
+    "logging": {
+      "enforce_managed_filters": true,
+      "notification_channel": "",
+      "resource_types": {},
+      "existing_metrics": {},
+      "existing_alerts": {}
+    },
+    "compute": {
+      "instances": [],
+      "acknowledge_ssh_access_change": false,
+      "acknowledge_external_ip_removal": false
+    },
+    "storage": {
+      "buckets": [],
+      "remove_project_public_bindings": false,
+      "acknowledge_public_access_removal": false,
+      "acknowledge_ubla_enable": false
+    }
   }
 }
